@@ -14,6 +14,9 @@ use app::{App, Mode};
 const USAGE: &str = "\
 dir_walker 2.0 — premium terminal directory explorer & analyzer
 
+The tree is rooted at the filesystem root (This PC / drives on Windows, / elsewhere)
+and opens expanded on PATH, so you can move freely across the whole filesystem.
+
 USAGE:
     dir_walker [PATH]
 
@@ -25,16 +28,17 @@ OPTIONS:
     -V, --version    Show version
 
 INTERACTIVE KEYS:
-    ↑/↓, j/k         Move selection
-    Enter / Space    Expand or collapse a folder
-    → / l            Expand, or jump into the first child
-    ← / h / Backspace  Collapse, or jump to the parent folder
-    d                Toggle directories-only mode (like `go -d`)
-    a                Expand / collapse all loaded folders
-    r / F5           Rescan the current directory
-    :                Open the command bar (cd, .., go [-d], ls, cls, help, exit)
-    ?                Show the full shortcut list
-    q                Quit
+    ↑/↓, j/k           Move selection
+    Enter / Space      Expand or collapse a folder
+    → / l              Expand, or jump into the first child
+    ← / h / Backspace  Collapse, or go to the parent folder (up to This PC)
+    d                  Toggle directories-only mode (like `go -d`)
+    a                  Expand / collapse loaded folders
+    s                  Analyze folder sizes in the background
+    r / F5             Reload and re-analyze the selected folder
+    :                  Command bar: cd <path>, .., go [-d], ls, cls, scan, help, exit
+    ?                  Show the full shortcut list
+    q                  Quit
 ";
 
 fn main() {
@@ -172,6 +176,7 @@ fn handle_normal_key(app: &mut App, key: KeyEvent) {
         KeyCode::Left | KeyCode::Char('h') | KeyCode::Backspace => app.collapse_or_parent(),
         KeyCode::Char('d') => app.toggle_dirs_only(),
         KeyCode::Char('a') => app.toggle_expand_all(),
+        KeyCode::Char('s') => app.scan_selected(),
         KeyCode::Char('r') | KeyCode::F(5) => app.refresh(),
         KeyCode::Esc => {
             app.status = None;

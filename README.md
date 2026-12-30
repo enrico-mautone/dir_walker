@@ -2,20 +2,25 @@
 
 A premium terminal directory explorer and analyzer, written in Rust.
 
-Browse folders as a live tree with recursive sizes, folder/file counts, a details
-panel and a command bar — with smooth keyboard navigation and a modern TUI.
+The tree is rooted at the **filesystem root** (`This PC` with all drives on Windows,
+`/` elsewhere) and opens expanded on the starting folder, so you can move freely
+up and down the whole filesystem — up to `This PC` and across drives.
 
 ## Features
 
-- **Interactive tree view** — expand/collapse folders, colored dirs/files/symlinks,
-  tree guides, right-aligned human-readable sizes.
-- **Live recursive analysis** — sizes, file and folder counts are computed in the
-  background with a progress indicator, updating the UI as they arrive.
+- **Full filesystem tree** — virtual root, drives, folders and files; the starting
+  folder is expanded and selected automatically, with its ancestors already open.
+- **Move anywhere** — arrow keys / `Enter` / `←` navigate the tree; `cd <path>`,
+  `..` and `go` in the command bar jump anywhere (absolute paths, relative to the
+  selected folder, `~` for home, `Tab` completion).
+- **Lazy background analysis** — folder sizes, file and folder counts are computed
+  in the background when a folder is opened (or on demand with `s`), with a
+  progress indicator. Nothing is scanned unless you open or ask for it, so starting
+  on a drive root stays instant.
 - **Details panel** — path, size breakdown (`bytes - KB - MB - GB`), modification
   time, contents count, access mode and depth for the selected item.
-- **Command bar** — keeps the original command set:
-  `cd <path>`, `..`, `go [-d]`, `ls`, `cls`, `help`, `exit`.
-  Includes command history (`↑`/`↓`) and `Tab` path completion.
+- **Command bar** — `cd <path>`, `..`, `go [-d]`, `scan`, `ls`, `cls`, `help`,
+  `exit`, with history (`↑`/`↓`) and `Tab` path completion.
 - **Directories-only mode** — toggle with `d` or `go -d`.
 - **Responsive layout** — details panel hides automatically on narrow terminals.
 - **Fast, native binary** — no runtime dependencies.
@@ -29,6 +34,8 @@ cargo build --release
 ```
 
 The binary is at `target/release/dir_walker(.exe)`.
+On Windows you can also double-click/run `dir_walker.bat`, which builds the
+release binary if missing and starts it.
 
 Optionally install it globally:
 
@@ -42,7 +49,9 @@ cargo install --path .
 dir_walker [PATH]
 ```
 
-`PATH` is optional and defaults to the current working directory.
+`PATH` is optional and defaults to the current working directory. The app opens
+on `PATH`, which is expanded and analyzed, while the rest of the filesystem stays
+reachable above and around it.
 
 ### Keyboard shortcuts
 
@@ -51,12 +60,13 @@ dir_walker [PATH]
 | `↑` / `↓` / `j` / `k` | Move selection |
 | `Enter` / `Space` | Expand or collapse a folder |
 | `→` / `l` | Expand, or jump to the first child |
-| `←` / `h` / `Backspace` | Collapse, or jump to the parent folder |
+| `←` / `h` / `Backspace` | Collapse, or go to the parent folder (up to `This PC`) |
 | `g` / `G` | Jump to first / last item |
 | `PgUp` / `PgDn` | Scroll one page |
 | `d` | Toggle directories-only mode (`go -d`) |
-| `a` | Expand / collapse all loaded folders |
-| `r` / `F5` | Rescan the current directory |
+| `a` | Expand / collapse loaded folders |
+| `s` | Analyze folder sizes in the background |
+| `r` / `F5` | Reload and re-analyze the selected folder |
 | `:` | Open the command bar |
 | `?` | Show all shortcuts |
 | `q` | Quit |
@@ -65,12 +75,13 @@ dir_walker [PATH]
 
 | Command | Action |
 |---|---|
-| `cd <path>` | Change root directory (`~` = home, relative paths resolve from the current root, `Tab` completes) |
-| `..` | Go to the parent directory |
+| `cd <path>` | Jump to a directory: absolute, relative to the selected folder, or `~` for home (`Tab` completes) |
+| `..` | Go to the parent folder (`cd ..` works too) |
 | `go` | Show the full tree (files included) |
 | `go -d` | Show directories only |
-| `ls` | Refresh the listing |
-| `cls` | Clear messages and collapse the tree |
+| `scan` | Analyze the selected folder |
+| `ls` | Reload the selected folder |
+| `cls` | Clear messages and collapse folders |
 | `help` | Open the shortcut overlay |
 | `exit` / `quit` | Leave dir_walker |
 

@@ -1,10 +1,11 @@
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 use ratatui::widgets::ListState;
 
+use crate::format::clean_path;
 use crate::tree::{ScanMessage, Tree};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,14 +44,17 @@ pub struct App {
     pub page_height: usize,
 }
 
-const COMMANDS: [&str; 9] = ["cd", "..", "go", "go -d", "ls", "cls", "help", "exit", "quit"];
+const COMMANDS: [&str; 10] = [
+    "cd", "..", "go", "go -d", "ls", "cls", "scan", "help", "exit", "quit",
+];
 
 impl App {
     pub fn new(start: Option<PathBuf>) -> App {
-        let root = start
+        let raw = start
             .or_else(|| env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
-        let (tree, rx) = Tree::new(root);
+        let resolved = clean_path(&fs::canonicalize(&raw).unwrap_or(raw));
+        let (tree, rx, start_idx) = Tree::new(&resolved);
         let mut app = App {
             tree,
             rx,
@@ -68,8 +72,15 @@ impl App {
             should_quit: false,
             page_height: 20,
         };
-        app.recompute_visible(None);
+        app.recompute_visible(Some(start_idx));
+        app.scroll_selection_to_top();
         app
+    }
+
+    /// Place the selected row near the top of the viewport so its children
+    /// (directly below it) are visible after a jump or at startup.
+    fn scroll_selection_to_top(&mut self) {
+        *self.list_state.offset_mut() = self.selected.saturating_sub(1);
     }
 
     pub fn recompute_visible(&mut self, keep_node: Option<usize>) {
@@ -86,6 +97,23 @@ impl App {
 
     pub fn selected_node(&self) -> Option<usize> {
         self.visible.get(self.selected).copied()
+    }
+
+    /// Directory used to resolve relative command paths: the selected folder,
+    /// or the parent of the selected file.
+    pub fn selected_dir(&self) -> Option<PathBuf> {
+        let idx = self.selected_node()?;
+        let n = &self.tree.nodes[idx];
+        if n.is_dir && !n.is_virtual {
+            return Some(n.path.clone());
+        }
+        let p = n.parent?;
+        let pn = &self.tree.nodes[p];
+        if pn.is_dir && !pn.is_virtual {
+            Some(pn.path.clone())
+        } else {
+            None
+        }
     }
 
     pub fn drain_scan(&mut self) {
@@ -140,11 +168,21 @@ impl App {
         let Some(idx) = self.selected_node() else { return };
         let node = &self.tree.nodes[idx];
         if node.is_dir && !node.is_symlink {
+            let became_expanded = !node.expanded;
             self.tree.toggle_expanded(idx);
             self.recompute_visible(Some(idx));
+            if became_expanded && !self.tree.nodes[idx].is_virtual {
+                let name = self.tree.nodes[idx].name.clone();
+                if self.tree.scanning() && self.tree.nodes[idx].stats.is_none() {
+                    self.toast(StatusKind::Info, format!("Analyzing {name}…"));
+                }
+            }
         } else {
             let name = node.name.clone();
-            self.toast(StatusKind::Info, format!("{name} is a file — press Enter on a folder to expand it"));
+            self.toast(
+                StatusKind::Info,
+                format!("{name} is a file — press Enter on a folder to expand it"),
+            );
         }
     }
 
@@ -177,23 +215,11 @@ impl App {
 
     pub fn jump_to_parent(&mut self) {
         let Some(idx) = self.selected_node() else { return };
-        if idx == 0 {
-            self.toast(StatusKind::Info, "Already at the top of the tree");
-            return;
-        }
-        let depth = self.tree.nodes[idx].depth;
-        let target_depth = depth - 1;
-        // Walk the visible list backwards to the nearest node one level up.
-        let mut target = None;
-        for i in (0..self.selected).rev() {
-            let n = &self.tree.nodes[self.visible[i]];
-            if n.depth == target_depth {
-                target = Some(self.visible[i]);
-                break;
+        match self.tree.nodes[idx].parent {
+            Some(parent) => {
+                self.recompute_visible(Some(parent));
             }
-        }
-        if let Some(t) = target {
-            self.recompute_visible(Some(t));
+            None => self.toast(StatusKind::Info, "Already at the filesystem root"),
         }
     }
 
@@ -209,31 +235,67 @@ impl App {
     }
 
     pub fn toggle_expand_all(&mut self) {
-        let any_collapsed = self.tree.nodes.iter().skip(1).any(|n| n.is_dir && n.expanded);
+        let any_expanded = self
+            .visible
+            .iter()
+            .skip(1)
+            .any(|&i| self.tree.nodes[i].is_dir && self.tree.nodes[i].expanded);
         let keep = self.selected_node();
-        if any_collapsed {
-            self.tree.collapse_all();
+        if any_expanded {
+            if let Some(k) = keep {
+                self.tree.collapse_all_keep(k);
+            }
             self.toast(StatusKind::Info, "Collapsed all folders");
         } else {
             self.tree.expand_all_loaded();
-            self.toast(StatusKind::Info, "Expanded all loaded folders");
+            self.toast(
+                StatusKind::Info,
+                "Expanded loaded folders — press s to analyze sizes",
+            );
         }
         self.recompute_visible(keep);
     }
 
-    pub fn refresh(&mut self) {
-        self.rx = self.tree.refresh();
-        self.recompute_visible(None);
-        self.toast(StatusKind::Info, "Rescanning current directory…");
+    /// Analyze the selected folder (or the parent folder of a selected file).
+    pub fn scan_selected(&mut self) {
+        let Some(sel) = self.selected_node() else { return };
+        let mut idx = sel;
+        if !self.tree.nodes[idx].is_dir {
+            match self.tree.nodes[idx].parent {
+                Some(p) => idx = p,
+                None => return,
+            }
+        }
+        if self.tree.nodes[idx].is_virtual {
+            self.toast(StatusKind::Error, "Select a drive or folder to analyze");
+            return;
+        }
+        let name = self.tree.nodes[idx].name.clone();
+        self.tree.scan_now(idx);
+        self.toast(StatusKind::Success, format!("Analyzing {name}…"));
     }
 
-    fn open_root(&mut self, path: &Path, ok_message: String) {
-        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        self.rx = self.tree.set_root(canonical);
-        self.selected = 0;
-        self.recompute_visible(None);
-        self.list_state.select(Some(0));
-        self.toast(StatusKind::Success, ok_message);
+    pub fn refresh(&mut self) {
+        let Some(sel) = self.selected_node() else { return };
+        let idx = if self.tree.nodes[sel].is_dir {
+            sel
+        } else {
+            match self.tree.nodes[sel].parent {
+                Some(p) => p,
+                None => return,
+            }
+        };
+        if self.tree.nodes[idx].is_virtual {
+            self.tree.reload_virtual();
+            self.recompute_visible(None);
+            self.go_top();
+            self.toast(StatusKind::Info, "Refreshed drives");
+            return;
+        }
+        let name = self.tree.nodes[idx].name.clone();
+        self.tree.reload(idx);
+        self.recompute_visible(Some(idx));
+        self.toast(StatusKind::Info, format!("Refreshing {name}…"));
     }
 
     // ---------- command mode ----------
@@ -292,11 +354,12 @@ impl App {
         let lower = trimmed.to_lowercase();
 
         if lower == ".." {
-            self.cd_parent();
-        } else if let Some(rest) = trimmed.strip_prefix("cd ").or_else(|| trimmed.strip_prefix("CD ")) {
-            self.cd_to(rest.trim());
+            self.jump_to_parent();
         } else if lower == "cd" {
             self.toast(StatusKind::Error, "Usage: cd <path>");
+        } else if lower.starts_with("cd ") || lower.starts_with("cd\t") {
+            let rest = trimmed[2..].trim().to_string();
+            self.cd_to(&rest);
         } else if lower.starts_with("go") {
             let only = lower.split_whitespace().any(|t| t == "-d");
             let keep = self.selected_node();
@@ -310,11 +373,13 @@ impl App {
         } else if lower == "ls" {
             self.refresh();
         } else if lower == "cls" {
-            self.tree.collapse_all();
-            self.recompute_visible(Some(0));
-            self.selected = 0;
-            self.list_state.select(Some(0));
+            if let Some(sel) = self.selected_node() {
+                self.tree.collapse_all_keep(sel);
+                self.recompute_visible(Some(sel));
+            }
             self.status = None;
+        } else if lower == "scan" {
+            self.scan_selected();
         } else if lower == "exit" || lower == "quit" {
             self.should_quit = true;
         } else if lower == "help" || lower == "?" {
@@ -327,44 +392,66 @@ impl App {
         }
     }
 
-    fn cd_parent(&mut self) {
-        match self.tree.root.parent() {
-            Some(parent) if parent != self.tree.root => {
-                let parent = parent.to_path_buf();
-                let name = parent
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| parent.to_string_lossy().to_string());
-                self.open_root(&parent, format!("Changed directory to {name}"));
+    fn jump_to_path(&mut self, path: &PathBuf, verb: &str) {
+        let clean = clean_path(path);
+        if let Some(idx) = self.tree.walk_to(&clean) {
+            self.tree.set_expanded(idx, true);
+            self.recompute_visible(Some(idx));
+            self.scroll_selection_to_top();
+            let name = {
+                let n = &self.tree.nodes[idx];
+                if n.is_virtual {
+                    n.name.clone()
+                } else {
+                    n.path
+                        .file_name()
+                        .map(|f| f.to_string_lossy().to_string())
+                        .unwrap_or_else(|| clean.display().to_string())
+                }
+            };
+            self.toast(StatusKind::Success, format!("{verb} {name}"));
+            if self.tree.nodes[idx].is_dir && !self.tree.nodes[idx].is_virtual && self.tree.nodes[idx].stats.is_none() {
+                self.toast(StatusKind::Success, format!("{verb} {name} — analyzing…"));
             }
-            _ => self.toast(StatusKind::Error, "Already at the filesystem root"),
+        } else {
+            self.toast(
+                StatusKind::Error,
+                format!("'{}' is not a valid directory", clean.display()),
+            );
         }
     }
 
     fn cd_to(&mut self, input: &str) {
-        if input.is_empty() {
+        let unquoted = input.trim_matches('"').trim_matches('\'');
+        if unquoted.is_empty() {
             self.toast(StatusKind::Error, "Usage: cd <path>");
             return;
         }
-        let unquoted = input.trim_matches('"').trim_matches('\'');
-        let expanded = expand_tilde(unquoted);
+        if unquoted == ".." {
+            self.jump_to_parent();
+            return;
+        }
+        if unquoted == "~" || unquoted.starts_with("~/") || unquoted.starts_with("~\\") {
+            let home = expand_tilde(unquoted);
+            match fs::canonicalize(&home) {
+                Ok(p) if p.is_dir() => self.jump_to_path(&p, "Changed directory to"),
+                _ => self.toast(StatusKind::Error, format!("'{input}' is not a valid directory")),
+            }
+            return;
+        }
+        let base = match self.selected_dir() {
+            Some(d) => d,
+            None => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        };
+        let expanded = PathBuf::from(unquoted);
         let candidate = if expanded.is_absolute() {
             expanded
         } else {
-            self.tree.root.join(expanded)
+            base.join(expanded)
         };
         match fs::canonicalize(&candidate) {
-            Ok(p) if p.is_dir() => {
-                let name = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| p.to_string_lossy().to_string());
-                self.open_root(&p, format!("Changed directory to {name}"));
-            }
-            Ok(_) => self.toast(
-                StatusKind::Error,
-                format!("'{input}' is not a directory"),
-            ),
+            Ok(p) if p.is_dir() => self.jump_to_path(&p, "Changed directory to"),
+            Ok(_) => self.toast(StatusKind::Error, format!("'{input}' is not a directory")),
             Err(_) => self.toast(
                 StatusKind::Error,
                 format!("'{input}' is not a valid directory"),
@@ -384,13 +471,19 @@ impl App {
                 None => ("", rest),
             };
             let base = if dir_part.is_empty() {
-                self.tree.root.clone()
+                match self.selected_dir() {
+                    Some(d) => d,
+                    None => return,
+                }
             } else {
-                let exp = expand_tilde(dir_part);
-                if exp.is_absolute() {
-                    exp
+                let expanded = PathBuf::from(dir_part);
+                if expanded.is_absolute() {
+                    expanded
                 } else {
-                    self.tree.root.join(exp)
+                    match self.selected_dir() {
+                        Some(d) => d.join(expanded),
+                        None => return,
+                    }
                 }
             };
             let mut dirs: Vec<String> = match fs::read_dir(&base) {
@@ -417,35 +510,32 @@ impl App {
             .filter(|c| c.starts_with(input.trim()))
             .collect();
         if let Some(first) = matches.first() {
-            self.command_input = if *first == "cd" { "cd ".to_string() } else { (*first).to_string() };
+            self.command_input = if *first == "cd" {
+                "cd ".to_string()
+            } else {
+                (*first).to_string()
+            };
         }
     }
 }
 
 fn expand_tilde(input: &str) -> PathBuf {
-    if input == "~" || input.starts_with("~/") || input.starts_with("~\\") {
-        let home = env::var_os("USERPROFILE")
-            .or_else(|| env::var_os("HOME"))
-            .map(PathBuf::from)
-            .unwrap_or_default();
-        if input.len() <= 1 {
-            return home;
-        }
+    let home = env::var_os("USERPROFILE")
+        .or_else(|| env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    if input == "~" {
+        return home;
+    }
+    if input.len() > 1 && (input.starts_with("~/") || input.starts_with("~\\")) {
         return home.join(&input[2..]);
     }
     PathBuf::from(input)
 }
 
-impl App {
-    pub fn current_dir(&self) -> &Path {
-        &self.tree.root
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use std::time::{Duration, Instant};
 
     fn make_tree(tag: &str) -> PathBuf {
@@ -465,11 +555,11 @@ mod tests {
 
     fn wait_scan(app: &mut App) {
         let start = Instant::now();
-        while app.tree.scanning && start.elapsed() < Duration::from_secs(5) {
+        while app.tree.scanning() && start.elapsed() < Duration::from_secs(5) {
             app.tick();
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(!app.tree.scanning, "scan did not finish in time");
+        assert!(!app.tree.scanning(), "scan did not finish in time");
         app.tick();
     }
 
@@ -487,65 +577,85 @@ mod tests {
             .unwrap_or_else(|| panic!("node {name} not found"))
     }
 
+    fn selected(app: &App) -> &crate::tree::Node {
+        &app.tree.nodes[app.selected_node().unwrap()]
+    }
+
     #[test]
-    fn scans_sizes_and_navigation() {
-        let base = make_tree("scan");
+    fn starts_at_target_and_exposes_filesystem_ancestors() {
+        let base = make_tree("start");
+        let canonical = clean_path(&fs::canonicalize(&base).unwrap());
         let mut app = App::new(Some(base.clone()));
         wait_scan(&mut app);
 
-        let stats = app.tree.root_stats().expect("root stats");
+        // selection starts on the target directory, with ancestors expanded above it
+        assert_eq!(clean_path(&selected(&app).path), canonical);
+        let root = app.visible[0];
+        assert!(app.tree.nodes[root].is_virtual);
+
+        // the target's children are visible and the whole subtree is analyzed
+        let start_idx = find(&app, base.file_name().unwrap().to_str().unwrap());
+        let stats = app.tree.nodes[start_idx].stats.expect("start stats");
         assert_eq!(stats.size, 5 + 2048 + 10);
         assert_eq!(stats.files, 3);
         assert_eq!(stats.dirs, 3);
-
-        // root + alpha + beta + root.txt (folders first)
-        let names: Vec<String> = app
-            .visible
-            .iter()
-            .map(|&i| app.tree.nodes[i].name.clone())
-            .collect();
-        assert_eq!(names, vec!["dir_walker_app_test_scan_".to_string() + &std::process::id().to_string(), "alpha".into(), "beta".into(), "root.txt".into()]);
-
-        // expand alpha -> children appear and size is propagated
-        let alpha = find(&app, "alpha");
-        app.tree.set_expanded(alpha, true);
-        app.recompute_visible(Some(alpha));
-        assert_eq!(app.tree.nodes[alpha].size, Some(5 + 2048));
-        assert!(app.visible.iter().any(|&i| app.tree.nodes[i].name == "file.txt"));
-        assert!(app.visible.iter().any(|&i| app.tree.nodes[i].name == "inner"));
-
-        // dirs-only hides files
-        app.toggle_dirs_only();
-        assert!(app.visible.iter().all(|&i| app.tree.nodes[i].is_dir));
-        app.toggle_dirs_only();
+        assert!(app.visible.iter().any(|&i| app.tree.nodes[i].name == "alpha"));
         assert!(app.visible.iter().any(|&i| app.tree.nodes[i].name == "root.txt"));
+
+        // parent navigation goes up to the real parent, all the way to This PC
+        app.jump_to_parent();
+        let parent_name = canonical.parent().unwrap().file_name().unwrap().to_str().unwrap().to_string();
+        assert_eq!(selected(&app).name, parent_name);
+        app.cd_to("..");
+        assert_eq!(
+            selected(&app).name,
+            canonical.parent().unwrap().parent().unwrap().file_name().unwrap().to_str().unwrap()
+        );
+
+        // can move into the drive root and then up to the virtual root
+        let drive = if cfg!(windows) {
+            format!("{}\\", &canonical.to_string_lossy()[..2])
+        } else {
+            "/".to_string()
+        };
+        submit(&mut app, &format!("cd {drive}"));
+        assert!(selected(&app).is_dir);
+        submit(&mut app, "..");
+        assert_eq!(app.visible[0], app.selected_node().unwrap());
+        assert!(selected(&app).is_virtual);
 
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn commands_work() {
+    fn commands_move_around_the_filesystem() {
         let base = make_tree("cmd");
         let mut app = App::new(Some(base.clone()));
         wait_scan(&mut app);
-        let root = app.tree.root.clone();
+        let start_idx = app.selected_node().unwrap();
 
         submit(&mut app, "go -d");
         assert!(app.dirs_only);
         submit(&mut app, "go");
         assert!(!app.dirs_only);
 
+        // relative cd from the selected directory
         submit(&mut app, "cd alpha");
-        assert_eq!(app.tree.root, fs::canonicalize(base.join("alpha")).unwrap());
-        assert!(matches!(app.status.as_ref().map(|s| s.kind), Some(StatusKind::Success)));
+        assert_eq!(selected(&app).name, "alpha");
         wait_scan(&mut app);
-        assert_eq!(app.tree.root_stats().unwrap().files, 2);
+        assert_eq!(selected(&app).stats.unwrap().files, 2);
+        assert!(app.visible.iter().any(|&i| app.tree.nodes[i].name == "file.txt"));
 
         submit(&mut app, "..");
-        assert_eq!(app.tree.root, root);
+        assert_eq!(app.selected_node().unwrap(), start_idx);
+
+        // absolute cd by canonical path
+        let alpha_abs = fs::canonicalize(base.join("alpha")).unwrap();
+        submit(&mut app, &format!("cd {}", alpha_abs.display()));
+        assert_eq!(selected(&app).name, "alpha");
 
         submit(&mut app, "cd does-not-exist");
-        assert_eq!(app.tree.root, root);
+        assert_eq!(selected(&app).name, "alpha");
         assert!(matches!(app.status.as_ref().map(|s| s.kind), Some(StatusKind::Error)));
 
         submit(&mut app, "bogus");
@@ -559,42 +669,52 @@ mod tests {
 
         submit(&mut app, "cls");
         assert!(app.status.is_none());
-        assert_eq!(app.selected, 0);
-
-        assert_eq!(app.history.len(), 9);
-        assert!(!app.should_quit);
-        submit(&mut app, "exit");
-        assert!(app.should_quit);
 
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn selection_navigation_and_history() {
+    fn expansion_scan_and_selection_navigation() {
         let base = make_tree("nav");
         let mut app = App::new(Some(base.clone()));
         wait_scan(&mut app);
 
-        app.move_selection(1);
-        assert_eq!(app.selected, 1);
-        assert_eq!(app.tree.nodes[app.selected_node().unwrap()].name, "alpha");
-
-        // Enter expands the folder; children insert right below it
-        app.activate_selected();
+        // move to "alpha" in the visible list and collapse/expand it
         let alpha = find(&app, "alpha");
+        let pos = app.visible.iter().position(|&i| i == alpha).unwrap();
+        app.selected = pos;
+        app.list_state.select(Some(pos));
+        assert!(!app.tree.nodes[alpha].expanded);
+        app.activate_selected();
         assert!(app.tree.nodes[alpha].expanded);
+        assert!(app.visible.iter().any(|&i| app.tree.nodes[i].name == "file.txt"));
         app.collapse_or_parent();
         assert!(!app.tree.nodes[alpha].expanded);
-        // collapsing a closed file jumps to its parent folder
-        app.move_selection(5);
-        let selected_idx = app.selected_node().unwrap();
-        if app.tree.nodes[selected_idx].name == "beta" {
-            app.collapse_or_parent();
-            assert_eq!(app.tree.nodes[app.selected_node().unwrap()].depth, 0);
-        }
+        assert!(!app.visible.iter().any(|&i| app.tree.nodes[i].name == "file.txt"));
+        app.activate_selected();
+        assert!(app.tree.nodes[alpha].expanded);
+        assert!(app.tree.nodes[alpha].stats.is_some());
+        assert!(app.visible.iter().any(|&i| app.tree.nodes[i].name == "file.txt"));
 
+        // expanding a sibling folder lazily analyzes it too
+        let beta = find(&app, "beta");
+        let bpos = app.visible.iter().position(|&i| i == beta).unwrap();
+        app.selected = bpos;
+        app.list_state.select(Some(bpos));
+        app.activate_selected();
+        wait_scan(&mut app);
+        assert_eq!(app.tree.nodes[beta].stats.unwrap().files, 0);
+
+        // dirs-only hides files at every level
+        app.toggle_dirs_only();
+        assert!(app.visible.iter().all(|&i| app.tree.nodes[i].is_dir));
+        app.toggle_dirs_only();
+
+        // expand all / collapse all
+        app.toggle_expand_all();
         app.go_top();
         assert_eq!(app.selected, 0);
+        assert!(app.tree.nodes[app.selected_node().unwrap()].is_virtual);
 
         // command history navigation
         submit(&mut app, "go -d");

@@ -74,7 +74,17 @@ fn panel_block(title: Vec<Span<'static>>, border: Color) -> Block<'static> {
 }
 
 fn render_header(frame: &mut Frame, app: &App, area: Rect) {
-    let root_display = clean_path(app.current_dir()).display().to_string();
+    let (root_display, is_virtual) = match app.selected_node() {
+        Some(idx) => {
+            let n = &app.tree.nodes[idx];
+            if n.is_virtual {
+                (n.name.clone(), true)
+            } else {
+                (clean_path(&n.path).display().to_string(), false)
+            }
+        }
+        None => (String::new(), true),
+    };
     let title = vec![
         Span::styled(" ◆ ", Style::default().fg(ACCENT)),
         Span::styled(
@@ -92,13 +102,14 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         .constraints([Constraint::Length(1), Constraint::Length(1)])
         .split(inner);
 
-    // Right side status: scanning progress or totals.
+    // Right side status: scanning progress or stats of the selected node.
     let spinner_idx = app.spinner % SPINNER.len();
-    let right_spans: Vec<Span> = if app.tree.scanning {
-        let p = app.tree.progress;
+    let selected = app.selected_node().map(|i| &app.tree.nodes[i]);
+    let right_spans: Vec<Span> = if app.tree.scanning() {
+        let p = app.tree.scan_totals();
         vec![
             Span::styled(
-                format!("{} scanning ", SPINNER[spinner_idx]),
+                format!("{} analyzing ", SPINNER[spinner_idx]),
                 Style::default().fg(WARN).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
@@ -106,26 +117,43 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(DIM_TEXT),
             ),
         ]
-    } else if let Some(stats) = app.tree.root_stats() {
-        vec![
-            Span::styled(
-                format!("{} folders", stats.dirs),
-                Style::default().fg(DIR_COLOR),
-            ),
-            Span::styled("  ·  ", Style::default().fg(MUTED)),
-            Span::styled(
-                format!("{} files", stats.files),
-                Style::default().fg(FILE_COLOR),
-            ),
-            Span::styled("  ·  ", Style::default().fg(MUTED)),
-            Span::styled(
-                human_size(stats.size),
+    } else if let Some(node) = selected {
+        if let Some(stats) = node.stats {
+            vec![
+                Span::styled(
+                    format!("{} folders", stats.dirs),
+                    Style::default().fg(DIR_COLOR),
+                ),
+                Span::styled("  ·  ", Style::default().fg(MUTED)),
+                Span::styled(
+                    format!("{} files", stats.files),
+                    Style::default().fg(FILE_COLOR),
+                ),
+                Span::styled("  ·  ", Style::default().fg(MUTED)),
+                Span::styled(
+                    human_size(stats.size),
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+            ]
+        } else if node.is_virtual {
+            vec![Span::styled(
+                format!("{} drives ", node.children.len()),
+                Style::default().fg(ACCENT),
+            )]
+        } else if node.is_dir {
+            vec![Span::styled(
+                "size — · press s to analyze ",
+                Style::default().fg(MUTED),
+            )]
+        } else {
+            vec![Span::styled(
+                format!("{} ", human_size(node.size.unwrap_or(0))),
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-        ]
+            )]
+        }
     } else {
-        vec![Span::styled("scanning… ", Style::default().fg(MUTED))]
+        vec![Span::styled("ready ", Style::default().fg(MUTED))]
     };
     let right_width: usize = right_spans
         .iter()
@@ -144,7 +172,7 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     let max_path = top_cols[0].width.saturating_sub(4) as usize;
     let path_line = Line::from(vec![
         Span::styled(" ", Style::default().fg(ACCENT)),
-        Span::styled("▸ ", Style::default().fg(ACCENT)),
+        Span::styled(if is_virtual { "◆ " } else { "▸ " }, Style::default().fg(ACCENT)),
         Span::styled(
             truncate(&root_display, max_path),
             Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
@@ -181,7 +209,7 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         None => Line::from(vec![
             Span::styled(" ", Style::default()),
             Span::styled(
-                "Select a folder and press Enter to expand it · press ? for all shortcuts",
+                "Enter expand · ← up · s analyze · : for cd/.. commands · ? all shortcuts",
                 Style::default().fg(MUTED),
             ),
         ]),
@@ -235,18 +263,23 @@ fn node_row(app: &App, idx: usize, content_width: usize) -> Line<'static> {
 
     let size_text = if let Some(size) = node.size {
         human_size(size)
-    } else if node.is_dir && app.tree.scanning {
+    } else if node.is_dir && app.tree.scanning() {
         "…".to_string()
     } else if node.is_dir {
-        "0 B".to_string()
+        "—".to_string()
     } else {
         String::new()
     };
+    let size_color = if node.size.is_some() { DIM_TEXT } else { MUTED };
 
     let raw_name = if node.depth == 0 {
-        format!("{}", node.name)
+        node.name.clone()
     } else if node.is_dir {
-        format!("{}/", node.name)
+        if node.name.ends_with(['\\', '/']) {
+            node.name.clone()
+        } else {
+            format!("{}/", node.name)
+        }
     } else {
         node.name.clone()
     };
@@ -273,7 +306,7 @@ fn node_row(app: &App, idx: usize, content_width: usize) -> Line<'static> {
         Span::styled(icon, Style::default().fg(icon_color)),
         Span::styled(name, name_style),
         Span::raw(" ".repeat(gap)),
-        Span::styled(size_text, Style::default().fg(DIM_TEXT)),
+        Span::styled(size_text, Style::default().fg(size_color)),
     ];
     Line::from(spans)
 }
@@ -330,17 +363,7 @@ fn render_details(frame: &mut Frame, app: &App, area: Rect) {
     let Some(idx) = app.selected_node() else { return };
     let node: &Node = &app.tree.nodes[idx];
     let width = inner.width.saturating_sub(2) as usize;
-
-    let kind = if node.depth == 0 {
-        "Directory (root)"
-    } else if node.is_symlink {
-        "Symbolic link"
-    } else if node.is_dir {
-        "Directory"
-    } else {
-        "File"
-    };
-    let kind_color = if node.is_dir { DIR_COLOR } else { FILE_COLOR };
+    let scanning = app.tree.scanning();
 
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(vec![
@@ -350,80 +373,111 @@ fn render_details(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
         ),
     ]));
-    lines.push(Line::from(vec![
-        Span::styled(" ", Style::default()),
-        Span::styled(kind, Style::default().fg(kind_color)),
-    ]));
-    lines.push(Line::from(""));
 
-    let full_path = clean_path(&node.path).display().to_string();
-    lines.push(Line::from(vec![
-        Span::styled(" Path       ", Style::default().fg(MUTED)),
-        Span::styled(truncate(&full_path, width.saturating_sub(12)), Style::default().fg(TEXT)),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled(" Size       ", Style::default().fg(MUTED)),
-        Span::styled(
-            match node.size {
-                Some(s) => human_size(s),
-                None => "calculating…".to_string(),
-            },
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ),
-    ]));
-    if let Some(s) = node.size {
+    if node.is_virtual {
         lines.push(Line::from(vec![
             Span::styled(" ", Style::default()),
-            Span::styled(
-                truncate(&detailed_size(s), width),
-                Style::default().fg(DIM_TEXT),
-            ),
+            Span::styled("Filesystem root", Style::default().fg(ACCENT)),
         ]));
-    }
-    lines.push(kv_line(
-        "Modified",
-        format_time(node.modified),
-        TEXT,
-    ));
-    if node.is_dir {
-        let contents = match node.stats {
-            Some(st) => format!("{} folders · {} files", st.dirs, st.files),
-            None if app.tree.scanning => "scanning…".to_string(),
-            None => "—".to_string(),
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled(" Drives     ", Style::default().fg(MUTED)),
+            Span::styled(node.children.len().to_string(), Style::default().fg(TEXT)),
+        ]));
+        let names: Vec<String> = node
+            .children
+            .iter()
+            .map(|&c| app.tree.nodes[c].name.clone())
+            .collect();
+        lines.push(Line::from(vec![
+            Span::styled(" ", Style::default()),
+            Span::styled(truncate(&names.join(" · "), width), Style::default().fg(DIM_TEXT)),
+        ]));
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled(" ", Style::default()),
+            Span::styled("Select a drive and press Enter to browse it.", Style::default().fg(MUTED)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled(" ", Style::default()),
+            Span::styled("Use : then cd <path> or .. to jump anywhere.", Style::default().fg(MUTED)),
+        ]));
+    } else {
+        let kind = if node.is_symlink {
+            "Symbolic link"
+        } else if node.is_dir {
+            "Directory"
+        } else {
+            "File"
         };
-        lines.push(kv_line("Contains", contents, TEXT));
-    }
-    lines.push(kv_line(
-        "Access",
-        if node.readonly { "Read-only".to_string() } else { "Read & write".to_string() },
-        if node.readonly { WARN } else { SUCCESS },
-    ));
-    lines.push(kv_line("Depth", node.depth.to_string(), TEXT));
-    if node.is_symlink {
-        lines.push(kv_line("Note", "Symlinks are not followed".to_string(), WARN));
-    }
-
-    lines.push(Line::from(""));
-    let total = app.tree.root_stats();
-    if let Some(st) = total {
-        lines.push(Line::from(vec![
-            Span::styled(" Total scanned ", Style::default().fg(MUTED)),
-            Span::styled(
-                human_size(st.size),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ),
-        ]));
+        let kind_color = if node.is_dir { DIR_COLOR } else { FILE_COLOR };
         lines.push(Line::from(vec![
             Span::styled(" ", Style::default()),
+            Span::styled(kind, Style::default().fg(kind_color)),
+        ]));
+        lines.push(Line::from(""));
+
+        let full_path = clean_path(&node.path).display().to_string();
+        lines.push(Line::from(vec![
+            Span::styled(" Path       ", Style::default().fg(MUTED)),
             Span::styled(
-                format!("{} folders · {} files", st.dirs, st.files),
-                Style::default().fg(DIM_TEXT),
+                truncate(&full_path, width.saturating_sub(12)),
+                Style::default().fg(TEXT),
             ),
         ]));
-    } else if app.tree.scanning {
-        let p = app.tree.progress;
+        let size_value = match node.size {
+            Some(s) => (human_size(s), ACCENT),
+            None if node.is_dir && scanning => ("analyzing…".to_string(), WARN),
+            None if node.is_dir => ("— press s to analyze".to_string(), MUTED),
+            None => ("—".to_string(), MUTED),
+        };
         lines.push(Line::from(vec![
-            Span::styled(" Scanning ", Style::default().fg(WARN)),
+            Span::styled(" Size       ", Style::default().fg(MUTED)),
+            Span::styled(
+                size_value.0,
+                Style::default().fg(size_value.1).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        if let Some(s) = node.size {
+            if s > 0 {
+                lines.push(Line::from(vec![
+                    Span::styled(" ", Style::default()),
+                    Span::styled(
+                        truncate(&detailed_size(s), width),
+                        Style::default().fg(DIM_TEXT),
+                    ),
+                ]));
+            }
+        }
+        lines.push(kv_line("Modified", format_time(node.modified), TEXT));
+        if node.is_dir {
+            let contents = match node.stats {
+                Some(st) => format!("{} folders · {} files", st.dirs, st.files),
+                None if scanning => "analyzing…".to_string(),
+                None => "—".to_string(),
+            };
+            lines.push(kv_line("Contains", contents, TEXT));
+        }
+        lines.push(kv_line(
+            "Access",
+            if node.readonly {
+                "Read-only".to_string()
+            } else {
+                "Read & write".to_string()
+            },
+            if node.readonly { WARN } else { SUCCESS },
+        ));
+        lines.push(kv_line("Depth", node.depth.to_string(), TEXT));
+        if node.is_symlink {
+            lines.push(kv_line("Note", "Symlinks are not followed".to_string(), WARN));
+        }
+    }
+
+    if scanning {
+        let p = app.tree.scan_totals();
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled(" Analyzing ", Style::default().fg(WARN)),
             Span::styled(
                 format!("{} files · {}", p.files, human_size(p.size)),
                 Style::default().fg(DIM_TEXT),
@@ -470,11 +524,12 @@ fn render_footer(frame: &mut Frame, area: Rect) {
     let hints: Vec<(&str, &str)> = vec![
         ("↑↓", "Move"),
         ("⏎", "Open"),
-        ("←", "Parent"),
-        ("d", "Dirs only"),
-        ("a", "Expand all"),
-        ("r", "Rescan"),
-        (":", "Command"),
+        ("←", "Up"),
+        ("d", "Dirs"),
+        ("a", "Expand"),
+        ("s", "Analyze"),
+        ("r", "Reload"),
+        (":", "Cmd"),
         ("?", "Help"),
         ("q", "Quit"),
     ];
@@ -509,19 +564,21 @@ fn render_help(frame: &mut Frame, area: Rect) {
         Line::from(vec![key("↑ / ↓ / j / k"), desc("Move the selection")]),
         Line::from(vec![key("Enter / Space"), desc("Expand or collapse a folder")]),
         Line::from(vec![key("→ / l"), desc("Expand, or jump to the first child")]),
-        Line::from(vec![key("← / h / ⌫"), desc("Collapse, or jump to the parent folder")]),
+        Line::from(vec![key("← / h / ⌫"), desc("Collapse, or go to the parent folder (up to This PC)")]),
         Line::from(vec![key("g / G"), desc("Jump to first / last item")]),
         Line::from(vec![key("PgUp / PgDn"), desc("Scroll one page")]),
         Line::from(vec![key("d"), desc("Toggle directories-only mode")]),
-        Line::from(vec![key("a"), desc("Expand or collapse all loaded folders")]),
-        Line::from(vec![key("r"), desc("Rescan the current directory")]),
+        Line::from(vec![key("a"), desc("Expand or collapse loaded folders")]),
+        Line::from(vec![key("s"), desc("Analyze folder sizes in the background")]),
+        Line::from(vec![key("r"), desc("Reload and re-analyze the selected folder")]),
         Line::from(""),
         head("COMMANDS  (press : to open the command bar)"),
-        Line::from(vec![key("cd <path>"), desc("Change root directory (Tab completes, ~ = home)")]),
-        Line::from(vec![key(".."), desc("Go to the parent directory")]),
+        Line::from(vec![key("cd <path>"), desc("Jump anywhere: absolute, relative, ~, Tab completes")]),
+        Line::from(vec![key(".."), desc("Go up to the parent folder (cd .. works too)")]),
         Line::from(vec![key("go / go -d"), desc("Show the full tree / directories only")]),
-        Line::from(vec![key("ls"), desc("Refresh the listing")]),
-        Line::from(vec![key("cls"), desc("Clear messages and collapse the tree")]),
+        Line::from(vec![key("scan"), desc("Analyze the selected folder")]),
+        Line::from(vec![key("ls"), desc("Reload the selected folder")]),
+        Line::from(vec![key("cls"), desc("Clear messages and collapse folders")]),
         Line::from(vec![key("help"), desc("Open this help")]),
         Line::from(vec![key("exit / quit"), desc("Leave dir_walker (or just press q)")]),
     ];
@@ -596,7 +653,7 @@ mod tests {
 
     fn wait_scan(app: &mut App) {
         let start = Instant::now();
-        while app.tree.scanning && start.elapsed() < Duration::from_secs(5) {
+        while app.tree.scanning() && start.elapsed() < Duration::from_secs(5) {
             app.tick();
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -614,8 +671,11 @@ mod tests {
         assert!(wide.contains("projects/"));
         assert!(wide.contains("notes.md"));
         assert!(wide.contains("Details"));
-        assert!(wide.contains("Command"));
+        assert!(wide.contains("Cmd"));
         assert!(wide.contains("15 B"));
+        // the selected starting folder sits near the top with its children visible
+        let base_name = base.file_name().unwrap().to_string_lossy().to_string();
+        assert!(wide.contains(&base_name));
 
         // narrow terminal: details pane hidden, still renders cleanly
         let narrow = render_text(&mut app, 60, 18);
