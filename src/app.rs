@@ -6,7 +6,7 @@ use std::sync::mpsc::Receiver;
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 
-use crate::format::clean_path;
+use crate::format::{clean_path, format_date};
 use crate::tree::{ScanMessage, Tree};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -377,9 +377,13 @@ impl App {
             let became_expanded = !node.expanded;
             self.tree.toggle_expanded(idx);
             self.recompute_visible(Some(idx));
-            if became_expanded && !self.tree.nodes[idx].is_virtual {
-                let name = self.tree.nodes[idx].name.clone();
-                if self.tree.scanning() && self.tree.nodes[idx].stats.is_none() {
+            if became_expanded
+                && !self.tree.nodes[idx].is_virtual
+                && self.tree.nodes[idx].stats.is_none()
+            {
+                let scanning = self.tree.scan_for_path(&self.tree.nodes[idx].path).is_some();
+                if scanning {
+                    let name = self.tree.nodes[idx].name.clone();
                     self.toast(StatusKind::Info, format!("Analyzing {name}…"));
                 }
             }
@@ -463,6 +467,7 @@ impl App {
     }
 
     /// Analyze the selected folder (or the parent folder of a selected file).
+    /// Cached results are reused: only folders never analyzed before are scanned.
     pub fn scan_selected(&mut self) {
         let Some(sel) = self.selected_node() else { return };
         let mut idx = sel;
@@ -477,6 +482,21 @@ impl App {
             return;
         }
         let name = self.tree.nodes[idx].name.clone();
+        if let Some(record) = self.tree.stats_cache.get(&self.tree.nodes[idx].path).copied() {
+            self.toast(
+                StatusKind::Info,
+                format!(
+                    "{} already analyzed on {} — press r to refresh",
+                    name,
+                    format_date(record.scanned_at)
+                ),
+            );
+            return;
+        }
+        if self.tree.scan_for_path(&self.tree.nodes[idx].path).is_some() {
+            self.toast(StatusKind::Info, format!("Analyzing {name}…"));
+            return;
+        }
         self.tree.scan_now(idx);
         self.toast(StatusKind::Success, format!("Analyzing {name}…"));
     }
@@ -615,9 +635,17 @@ impl App {
                         .unwrap_or_else(|| clean.display().to_string())
                 }
             };
-            self.toast(StatusKind::Success, format!("{verb} {name}"));
-            if self.tree.nodes[idx].is_dir && !self.tree.nodes[idx].is_virtual && self.tree.nodes[idx].stats.is_none() {
-                self.toast(StatusKind::Success, format!("{verb} {name} — analyzing…"));
+            let scanning = self.tree.nodes[idx].is_dir
+                && !self.tree.nodes[idx].is_virtual
+                && self.tree.nodes[idx].stats.is_none()
+                && self.tree.scan_for_path(&self.tree.nodes[idx].path).is_some();
+            if scanning {
+                self.toast(
+                    StatusKind::Success,
+                    format!("{verb} {name} — analyzing…"),
+                );
+            } else {
+                self.toast(StatusKind::Success, format!("{verb} {name}"));
             }
         } else {
             self.toast(
@@ -932,6 +960,35 @@ mod tests {
         assert_eq!(app.command_input, "go -d");
         app.history_next();
         assert_eq!(app.command_input, "go");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_command_reuses_cache_and_refresh_rescans() {
+        let base = make_tree("cachescan");
+        let mut app = App::new(Some(base.clone()));
+        wait_scan(&mut app);
+
+        let base_name = base.file_name().unwrap().to_string_lossy().to_string();
+        let idx = find(&app, &base_name);
+        let scanned_at = app.tree.nodes[idx].scanned_at.expect("initial scan timestamp");
+        assert_eq!(app.tree.nodes[idx].stats.unwrap().files, 3);
+
+        // `s` / `scan` on an already analyzed folder reuses the cache.
+        app.scan_selected();
+        assert!(!app.tree.scanning());
+        let status = app.status.as_ref().unwrap().text.clone();
+        assert!(status.contains("already analyzed on"), "status: {status}");
+        assert!(status.contains(&format_date(scanned_at)));
+
+        // `r` / `ls` forces a fresh scan and refreshes the timestamp.
+        app.refresh();
+        assert!(app.tree.scanning());
+        wait_scan(&mut app);
+        let new_ts = app.tree.nodes[idx].scanned_at.expect("rescan timestamp");
+        assert!(new_ts >= scanned_at);
+        assert_eq!(app.tree.nodes[idx].stats.unwrap().files, 3);
 
         let _ = fs::remove_dir_all(&base);
     }

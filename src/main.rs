@@ -39,8 +39,8 @@ INTERACTIVE KEYS:
     ← / h / Backspace  Collapse, or go to the parent folder (up to This PC)
     d                  Toggle directories-only mode (like `go -d`)
     a                  Expand / collapse loaded folders
-    s                  Analyze folder sizes in the background
-    r / F5             Reload and re-analyze the selected folder
+    s                  Analyze folder sizes (saved scans are reused)
+    r / F5             Reload and force a fresh analysis of the selected folder
     Tab                Focus the allocation map shown in the details panel
     Arrows (in map)    Select a block (folder or file) in the map
     Enter (in map)     Open the selected folder inside the map

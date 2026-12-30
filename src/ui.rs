@@ -7,7 +7,7 @@ use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Focus, MapHit, Mode, StatusKind};
-use crate::format::{clean_path, detailed_size, format_time, human_size, truncate};
+use crate::format::{clean_path, detailed_size, format_date, format_time, human_size, truncate};
 use crate::tree::{Node, Tree};
 
 const BG_PANEL: Color = Color::Rgb(15, 23, 42);
@@ -280,7 +280,7 @@ fn node_row(app: &App, idx: usize, content_width: usize) -> Line<'static> {
 
     let size_text = if let Some(size) = node.size {
         human_size(size)
-    } else if node.is_dir && app.tree.scanning() {
+    } else if node.is_dir && app.tree.scan_for_path(&node.path).is_some() {
         "…".to_string()
     } else if node.is_dir {
         "—".to_string()
@@ -378,9 +378,17 @@ fn render_details(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(block, area);
 
     let Some(idx) = app.selected_node() else { return };
-    let node: &Node = &app.tree.nodes[idx];
     let width = inner.width.saturating_sub(2) as usize;
-    let scanning = app.tree.scanning();
+    let selected_scan = {
+        let node = &app.tree.nodes[idx];
+        if node.is_dir && !node.is_virtual {
+            app.tree.scan_for_path(&node.path).cloned()
+        } else {
+            None
+        }
+    };
+    let scan_active = selected_scan.is_some();
+    let node: &Node = &app.tree.nodes[idx];
 
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(vec![
@@ -444,7 +452,7 @@ fn render_details(frame: &mut Frame, app: &mut App, area: Rect) {
         ]));
         let size_value = match node.size {
             Some(s) => (human_size(s), ACCENT),
-            None if node.is_dir && scanning => ("analyzing…".to_string(), WARN),
+            None if node.is_dir && scan_active => ("analyzing…".to_string(), WARN),
             None if node.is_dir => ("— press s to analyze".to_string(), MUTED),
             None => ("—".to_string(), MUTED),
         };
@@ -470,7 +478,7 @@ fn render_details(frame: &mut Frame, app: &mut App, area: Rect) {
         if node.is_dir {
             let contents = match node.stats {
                 Some(st) => format!("{} folders · {} files", st.dirs, st.files),
-                None if scanning => "analyzing…".to_string(),
+                None if scan_active => "analyzing…".to_string(),
                 None => "—".to_string(),
             };
             lines.push(kv_line("Contains", contents, TEXT));
@@ -485,21 +493,68 @@ fn render_details(frame: &mut Frame, app: &mut App, area: Rect) {
             if node.readonly { WARN } else { SUCCESS },
         ));
         lines.push(kv_line("Depth", node.depth.to_string(), TEXT));
+        if node.is_dir && !node.is_virtual {
+            let last_scan = match node.scanned_at {
+                Some(ts) => format_date(ts),
+                None => "—".to_string(),
+            };
+            let color = if node.scanned_at.is_some() { TEXT } else { MUTED };
+            lines.push(kv_line("Last scan", last_scan, color));
+        }
         if node.is_symlink {
             lines.push(kv_line("Note", "Symlinks are not followed".to_string(), WARN));
         }
     }
 
-    if scanning {
-        let p = app.tree.scan_totals();
+    if let Some(scan) = &selected_scan {
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
-            Span::styled(" Analyzing ", Style::default().fg(WARN)),
             Span::styled(
-                format!("{} files · {}", p.files, human_size(p.size)),
-                Style::default().fg(DIM_TEXT),
+                " Analyzing ",
+                Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                truncate(&scan.name, width.saturating_sub(12)),
+                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
             ),
         ]));
+        match scan.total_files {
+            None => {
+                lines.push(Line::from(vec![
+                    Span::styled(" ", Style::default()),
+                    Span::styled("Counting files…", Style::default().fg(DIM_TEXT)),
+                ]));
+            }
+            Some(total) => {
+                let done = scan.progress.files.min(total);
+                let ratio = if total == 0 {
+                    1.0
+                } else {
+                    done as f64 / total as f64
+                };
+                let pct = (ratio * 100.0).round() as u32;
+                let bar_w = width.max(8);
+                let filled = ((bar_w as f64) * ratio).round().clamp(0.0, bar_w as f64) as usize;
+                lines.push(Line::from(vec![
+                    Span::styled(" ", Style::default()),
+                    Span::styled("█".repeat(filled), Style::default().fg(WARN)),
+                    Span::styled(
+                        "░".repeat(bar_w - filled),
+                        Style::default().fg(Color::Rgb(55, 65, 81)),
+                    ),
+                ]));
+                lines.push(Line::from(vec![
+                    Span::styled(" ", Style::default()),
+                    Span::styled(
+                        format!(
+                            "{done} / {total} files · {pct}% · {}",
+                            human_size(scan.progress.size)
+                        ),
+                        Style::default().fg(DIM_TEXT),
+                    ),
+                ]));
+            }
+        }
     }
 
     let info_h = lines.len() as u16;
@@ -564,6 +619,10 @@ fn render_details(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
+    let root_scan = app
+        .tree
+        .scan_for_path(&app.tree.nodes[root_idx].path)
+        .cloned();
     let hint: Option<String> = {
         let root_node = &app.tree.nodes[root_idx];
         if root_node.is_virtual {
@@ -571,8 +630,11 @@ fn render_details(frame: &mut Frame, app: &mut App, area: Rect) {
         } else if root_node.is_symlink {
             Some("Symbolic links are not analyzed".to_string())
         } else if root_node.stats.is_none() {
-            if scanning {
-                Some(format!("Analyzing {root_name}… sizes will appear here"))
+            if let Some(scan) = &root_scan {
+                Some(format!(
+                    "Analyzing {}… sizes will appear here",
+                    scan.name
+                ))
             } else {
                 Some(format!(
                     "Press s to analyze {root_name} and reveal its allocation map"
@@ -1090,8 +1152,8 @@ fn render_help(frame: &mut Frame, area: Rect) {
         Line::from(vec![key("PgUp / PgDn"), desc("Scroll one page")]),
         Line::from(vec![key("d"), desc("Toggle directories-only mode")]),
         Line::from(vec![key("a"), desc("Expand or collapse loaded folders")]),
-        Line::from(vec![key("s"), desc("Analyze folder sizes in the background")]),
-        Line::from(vec![key("r"), desc("Reload and re-analyze the selected folder")]),
+        Line::from(vec![key("s"), desc("Analyze folder sizes (reuses saved scans)")]),
+        Line::from(vec![key("r"), desc("Reload and force a fresh analysis")]),
         Line::from(vec![key("Tab"), desc("Focus the allocation map (arrow keys select blocks)")]),
         Line::from(vec![key("Enter (in map)"), desc("Open the selected folder inside the map")]),
         Line::from(vec![key("Mouse click"), desc("Select the corresponding block in the tree")]),
@@ -1100,8 +1162,8 @@ fn render_help(frame: &mut Frame, area: Rect) {
         Line::from(vec![key("cd <path>"), desc("Jump anywhere: absolute, relative, ~, Tab completes")]),
         Line::from(vec![key(".."), desc("Go up to the parent folder (cd .. works too)")]),
         Line::from(vec![key("go / go -d"), desc("Show the full tree / directories only")]),
-        Line::from(vec![key("scan"), desc("Analyze the selected folder")]),
-        Line::from(vec![key("ls"), desc("Reload the selected folder")]),
+        Line::from(vec![key("scan"), desc("Analyze the selected folder (reuses saved scans)")]),
+        Line::from(vec![key("ls"), desc("Reload and force a fresh analysis")]),
         Line::from(vec![key("cls"), desc("Clear messages and collapse folders")]),
         Line::from(vec![key("help"), desc("Open this help")]),
         Line::from(vec![key("exit / quit"), desc("Leave dir_walker (or just press q)")]),
@@ -1282,6 +1344,116 @@ mod tests {
         app.exit_map_focus(false);
         assert_eq!(app.focus, Focus::Tree);
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn details_show_scan_progress_only_for_scanned_folder_and_subfolders() {
+        use crate::tree::{DirStats, ScanState};
+
+        let base = make_tree("scanui");
+        let sibling = base.with_file_name(format!(
+            "{}_sibling",
+            base.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = fs::remove_dir_all(&sibling);
+        fs::create_dir_all(&sibling).unwrap();
+        let mut app = App::new(Some(base.clone()));
+        wait_scan(&mut app);
+
+        let base_name = base.file_name().unwrap().to_string_lossy().to_string();
+        let canonical_base = clean_path(&fs::canonicalize(&base).unwrap());
+        let base_idx = app
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.name == base_name)
+            .unwrap();
+        let projects = app
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.name == "projects")
+            .unwrap();
+        let notes = app.tree.nodes.iter().position(|n| n.name == "notes.md").unwrap();
+        let _ = base_idx;
+
+        // The last scan date (no time) is shown for the analyzed folder.
+        let recorded = app
+            .tree
+            .stats_cache
+            .get(&canonical_base)
+            .copied()
+            .expect("start folder cached");
+        let date = format_date(recorded.scanned_at);
+        let text = render_text(&mut app, 120, 40);
+        assert!(text.contains("Last scan"));
+        assert!(text.contains(&date));
+        assert_eq!(date.len(), 10, "date should be YYYY-MM-DD without time");
+
+        // Simulate an active scan launched on the base folder.
+        app.tree.scan_states.insert(
+            777,
+            ScanState {
+                root: canonical_base.clone(),
+                name: base_name.clone(),
+                progress: DirStats {
+                    size: 1024,
+                    files: 2,
+                    dirs: 1,
+                },
+                total_files: Some(4),
+            },
+        );
+        app.tree.active_scans += 1;
+
+        // Selected folder = scan root: Analyzing <name> + progress bar/counts.
+        let text = render_text(&mut app, 120, 40);
+        assert!(text.contains("Analyzing "));
+        assert!(text.contains("2 / 4 files"));
+        assert!(text.contains("50%"));
+        assert!(text.contains('█'));
+        assert!(text.contains('░'));
+
+        // Selecting a file hides the Analyzing block.
+        app.select_node(notes);
+        let text = render_text(&mut app, 120, 40);
+        assert!(!text.contains("Analyzing "));
+
+        // Selecting a subfolder of the scanned folder keeps it visible.
+        app.select_node(projects);
+        let text = render_text(&mut app, 120, 40);
+        assert!(text.contains("Analyzing "));
+        assert!(text.contains("2 / 4 files"));
+
+        // Move to an unrelated folder while a scan of `base` is still active:
+        // its details must not show the Analyzing block.
+        app.tree.scan_states.clear();
+        app.tree.active_scans = 0;
+        app.command_input = format!("cd {}", sibling.display());
+        app.mode = Mode::Command;
+        app.submit_command();
+        wait_scan(&mut app);
+        app.tree.scan_states.insert(
+            778,
+            ScanState {
+                root: canonical_base.clone(),
+                name: base_name.clone(),
+                progress: DirStats {
+                    size: 1024,
+                    files: 2,
+                    dirs: 1,
+                },
+                total_files: Some(4),
+            },
+        );
+        app.tree.active_scans += 1;
+        let text = render_text(&mut app, 120, 40);
+        assert!(!text.contains("Analyzing "));
+
+        app.tree.scan_states.clear();
+        app.tree.active_scans = 0;
+        let _ = fs::remove_dir_all(&sibling);
         let _ = fs::remove_dir_all(&base);
     }
 }

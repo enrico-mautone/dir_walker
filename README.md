@@ -15,8 +15,14 @@ up and down the whole filesystem — up to `This PC` and across drives.
   selected folder, `~` for home, `Tab` completion).
 - **Lazy background analysis** — folder sizes, file and folder counts are computed
   in the background when a folder is opened (or on demand with `s`), with a
-  progress indicator. Nothing is scanned unless you open or ask for it, so starting
-  on a drive root stays instant.
+  progress bar (files scanned / total files) and the name of the folder being
+  analyzed. Nothing is scanned unless you open or ask for it, so starting on a
+  drive root stays instant.
+- **Persistent scan cache** — scan results are saved and reused across sessions,
+  so folders already analyzed are not scanned again from scratch. The details
+  panel shows the date of the last scan (without time); the Analyzing block appears
+  only when the selected folder (or one of its subfolders) is actually being
+  scanned. Press `r` / `ls` to force a fresh scan.
 - **Details panel** — path, size breakdown (`bytes - KB - MB - GB`), modification
   time, contents count, access mode and depth for the selected item.
 - **Allocation map (treemap)** — under the details, a WinDirStat-style map of how
@@ -70,8 +76,8 @@ reachable above and around it.
 | `PgUp` / `PgDn` | Scroll one page |
 | `d` | Toggle directories-only mode (`go -d`) |
 | `a` | Expand / collapse loaded folders |
-| `s` | Analyze folder sizes in the background |
-| `r` / `F5` | Reload and re-analyze the selected folder |
+| `s` | Analyze folder sizes (reuses saved scan results if available) |
+| `r` / `F5` | Reload and force a fresh analysis of the selected folder |
 | `Tab` | Focus the allocation map (`Tab` / `Esc` to go back) |
 | `←↑↓→` (in map) | Move selection between allocation blocks |
 | `Enter` (in map) | Open the selected folder inside the map |
@@ -88,8 +94,8 @@ reachable above and around it.
 | `..` | Go to the parent folder (`cd ..` works too) |
 | `go` | Show the full tree (files included) |
 | `go -d` | Show directories only |
-| `scan` | Analyze the selected folder |
-| `ls` | Reload the selected folder |
+| `scan` | Analyze the selected folder (reuses saved scan results) |
+| `ls` | Reload and force a fresh analysis of the selected folder |
 | `cls` | Clear messages and collapse folders |
 | `help` | Open the shortcut overlay |
 | `exit` / `quit` | Leave dir_walker |

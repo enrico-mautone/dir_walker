@@ -51,6 +51,17 @@ pub fn format_time(t: Option<SystemTime>) -> String {
     }
 }
 
+/// Local calendar date (no time) for a Unix timestamp in seconds.
+pub fn format_date(unix_secs: i64) -> String {
+    match chrono::DateTime::from_timestamp(unix_secs, 0) {
+        Some(dt) => dt
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d")
+            .to_string(),
+        None => "—".to_string(),
+    }
+}
+
 /// Truncate a string (by chars) to fit `max` columns, adding an ellipsis.
 pub fn truncate(s: &str, max: usize) -> String {
     if max == 0 {
