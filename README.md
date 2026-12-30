@@ -22,7 +22,7 @@ up and down the whole filesystem — up to `This PC` and across drives.
   so folders already analyzed are not scanned again from scratch. The details
   panel shows the date of the last scan (without time); the Analyzing block appears
   only when the selected folder (or one of its subfolders) is actually being
-  scanned. Press `r` / `ls` to force a fresh scan.
+  scanned. Press `r` / `ls` (or run `:rescan`) to force a fresh scan.
 - **Details panel** — path, size breakdown (`bytes - KB - MB - GB`), modification
   time, contents count, access mode and depth for the selected item.
 - **Allocation map (treemap)** — under the details, a WinDirStat-style map of how
@@ -30,8 +30,8 @@ up and down the whole filesystem — up to `This PC` and across drives.
   files), colored by type. Click a block to select the corresponding folder or
   file in the tree; `Tab` moves keyboard focus into the map to move between
   blocks with the arrows and `Enter` to open a folder inside the map.
-- **Command bar** — `cd <path>`, `..`, `go [-d]`, `scan`, `ls`, `cls`, `help`,
-  `exit`, with history (`↑`/`↓`) and `Tab` path completion.
+- **Command bar** — `cd <path>`, `..`, `go [-d]`, `scan`, `rescan`, `ls`, `cls`,
+  `help`, `exit`, with history (`↑`/`↓`) and `Tab` path completion.
 - **Directories-only mode** — toggle with `d` or `go -d`.
 - **Responsive layout** — details panel hides automatically on narrow terminals.
 - **Fast, native binary** — no runtime dependencies.
@@ -95,6 +95,7 @@ reachable above and around it.
 | `go` | Show the full tree (files included) |
 | `go -d` | Show directories only |
 | `scan` | Analyze the selected folder (reuses saved scan results) |
+| `rescan` | Force a fresh scan of the selected folder (`scan -f` works too) |
 | `ls` | Reload and force a fresh analysis of the selected folder |
 | `cls` | Clear messages and collapse folders |
 | `help` | Open the shortcut overlay |

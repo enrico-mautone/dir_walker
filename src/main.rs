@@ -46,7 +46,7 @@ INTERACTIVE KEYS:
     Enter (in map)     Open the selected folder inside the map
     Esc / Tab (in map) Return focus to the tree
     Mouse              Click an allocation block to select it in the tree
-    :                  Command bar: cd <path>, .., go [-d], ls, cls, scan, help, exit
+    :                  Command bar: cd <path>, .., go [-d], ls, cls, scan, rescan, help, exit
     ?                  Show the full shortcut list
     q                  Quit
 ";

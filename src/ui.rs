@@ -8,7 +8,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Focus, MapHit, Mode, StatusKind};
 use crate::format::{clean_path, detailed_size, format_date, format_time, human_size, truncate};
-use crate::tree::{Node, Tree};
+use crate::tree::{Node, ScanState, Tree};
 
 const BG_PANEL: Color = Color::Rgb(15, 23, 42);
 const BORDER: Color = Color::Rgb(51, 65, 85);
@@ -124,13 +124,24 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     let selected = app.selected_node().map(|i| &app.tree.nodes[i]);
     let right_spans: Vec<Span> = if app.tree.scanning() {
         let p = app.tree.scan_totals();
+        let scan_name = app
+            .tree
+            .scan_states
+            .iter()
+            .max_by_key(|(id, _)| **id)
+            .map(|(_, s)| s.name.clone())
+            .unwrap_or_default();
         vec![
             Span::styled(
                 format!("{} analyzing ", SPINNER[spinner_idx]),
                 Style::default().fg(WARN).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("{} files · {} ", p.files, human_size(p.size)),
+                truncate(&scan_name, 24),
+                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" · {} files · {} ", p.files, human_size(p.size)),
                 Style::default().fg(DIM_TEXT),
             ),
         ]
@@ -366,6 +377,82 @@ fn kv_line<'a>(key: &'a str, value: String, value_color: Color) -> Line<'a> {
     ])
 }
 
+/// Lines for the "Analyzing <folder>" block shown in the details panel while
+/// the selected folder (or one of its subfolders) is being scanned.
+fn scan_progress_lines(app: &App, scan: &ScanState, width: usize) -> Vec<Line<'static>> {
+    let track_color = Color::Rgb(55, 65, 81);
+    let mut lines = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled(" ", Style::default()),
+        Span::styled(
+            "Analyzing ",
+            Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            truncate(&scan.name, width.saturating_sub(11)),
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    let bar_w = width.saturating_sub(1).max(8);
+    match scan.total_files {
+        None => {
+            // Indeterminate sliding bar while total file count is discovered.
+            let seg = (bar_w / 4).max(2).min(bar_w);
+            let span = bar_w.saturating_sub(seg).max(1);
+            let start = app.spinner % (span + 1);
+            lines.push(Line::from(vec![
+                Span::styled(" ", Style::default()),
+                Span::styled("░".repeat(start), Style::default().fg(track_color)),
+                Span::styled("█".repeat(seg), Style::default().fg(WARN)),
+                Span::styled(
+                    "░".repeat(bar_w - start - seg),
+                    Style::default().fg(track_color),
+                ),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled(" ", Style::default()),
+                Span::styled(
+                    format!(
+                        "Counting files… {} found so far · {}",
+                        scan.progress.files,
+                        human_size(scan.progress.size)
+                    ),
+                    Style::default().fg(DIM_TEXT),
+                ),
+            ]));
+        }
+        Some(total) => {
+            let done = scan.progress.files.min(total);
+            let ratio = if total == 0 {
+                1.0
+            } else {
+                done as f64 / total as f64
+            };
+            let pct = (ratio * 100.0).round() as u32;
+            let filled = ((bar_w as f64) * ratio).round().clamp(0.0, bar_w as f64) as usize;
+            lines.push(Line::from(vec![
+                Span::styled(" ", Style::default()),
+                Span::styled("█".repeat(filled), Style::default().fg(WARN)),
+                Span::styled(
+                    "░".repeat(bar_w - filled),
+                    Style::default().fg(track_color),
+                ),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled(" ", Style::default()),
+                Span::styled(
+                    format!(
+                        "{done} / {total} files · {pct}% · {}",
+                        human_size(scan.progress.size)
+                    ),
+                    Style::default().fg(DIM_TEXT),
+                ),
+            ]));
+        }
+    }
+    lines
+}
+
 fn render_details(frame: &mut Frame, app: &mut App, area: Rect) {
     let block = panel_block(
         vec![Span::styled(
@@ -440,6 +527,9 @@ fn render_details(frame: &mut Frame, app: &mut App, area: Rect) {
             Span::styled(" ", Style::default()),
             Span::styled(kind, Style::default().fg(kind_color)),
         ]));
+        if let Some(scan) = &selected_scan {
+            lines.extend(scan_progress_lines(app, scan, width));
+        }
         lines.push(Line::from(""));
 
         let full_path = clean_path(&node.path).display().to_string();
@@ -503,57 +593,6 @@ fn render_details(frame: &mut Frame, app: &mut App, area: Rect) {
         }
         if node.is_symlink {
             lines.push(kv_line("Note", "Symlinks are not followed".to_string(), WARN));
-        }
-    }
-
-    if let Some(scan) = &selected_scan {
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled(
-                " Analyzing ",
-                Style::default().fg(WARN).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                truncate(&scan.name, width.saturating_sub(12)),
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        match scan.total_files {
-            None => {
-                lines.push(Line::from(vec![
-                    Span::styled(" ", Style::default()),
-                    Span::styled("Counting files…", Style::default().fg(DIM_TEXT)),
-                ]));
-            }
-            Some(total) => {
-                let done = scan.progress.files.min(total);
-                let ratio = if total == 0 {
-                    1.0
-                } else {
-                    done as f64 / total as f64
-                };
-                let pct = (ratio * 100.0).round() as u32;
-                let bar_w = width.max(8);
-                let filled = ((bar_w as f64) * ratio).round().clamp(0.0, bar_w as f64) as usize;
-                lines.push(Line::from(vec![
-                    Span::styled(" ", Style::default()),
-                    Span::styled("█".repeat(filled), Style::default().fg(WARN)),
-                    Span::styled(
-                        "░".repeat(bar_w - filled),
-                        Style::default().fg(Color::Rgb(55, 65, 81)),
-                    ),
-                ]));
-                lines.push(Line::from(vec![
-                    Span::styled(" ", Style::default()),
-                    Span::styled(
-                        format!(
-                            "{done} / {total} files · {pct}% · {}",
-                            human_size(scan.progress.size)
-                        ),
-                        Style::default().fg(DIM_TEXT),
-                    ),
-                ]));
-            }
         }
     }
 
@@ -1163,6 +1202,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         Line::from(vec![key(".."), desc("Go up to the parent folder (cd .. works too)")]),
         Line::from(vec![key("go / go -d"), desc("Show the full tree / directories only")]),
         Line::from(vec![key("scan"), desc("Analyze the selected folder (reuses saved scans)")]),
+        Line::from(vec![key("rescan"), desc("Force a fresh scan of the selected folder (same as ls)")]),
         Line::from(vec![key("ls"), desc("Reload and force a fresh analysis")]),
         Line::from(vec![key("cls"), desc("Clear messages and collapse folders")]),
         Line::from(vec![key("help"), desc("Open this help")]),
@@ -1391,7 +1431,31 @@ mod tests {
         assert!(text.contains(&date));
         assert_eq!(date.len(), 10, "date should be YYYY-MM-DD without time");
 
-        // Simulate an active scan launched on the base folder.
+        // Simulate an active scan launched on the base folder during the
+        // counting phase: name + indeterminate bar + found-so-far text.
+        app.tree.scan_states.insert(
+            776,
+            ScanState {
+                root: canonical_base.clone(),
+                name: base_name.clone(),
+                progress: DirStats {
+                    size: 1024,
+                    files: 2,
+                    dirs: 1,
+                },
+                total_files: None,
+            },
+        );
+        app.tree.active_scans += 1;
+        let text = render_text(&mut app, 120, 40);
+        assert!(text.contains("Analyzing "));
+        assert!(text.contains(&base_name));
+        assert!(text.contains("Counting files"));
+        assert!(text.contains('█'));
+        assert!(text.contains('░'));
+        app.tree.scan_states.clear();
+        app.tree.active_scans = 0;
+
         app.tree.scan_states.insert(
             777,
             ScanState {
@@ -1410,6 +1474,7 @@ mod tests {
         // Selected folder = scan root: Analyzing <name> + progress bar/counts.
         let text = render_text(&mut app, 120, 40);
         assert!(text.contains("Analyzing "));
+        assert!(text.contains(&base_name));
         assert!(text.contains("2 / 4 files"));
         assert!(text.contains("50%"));
         assert!(text.contains('█'));

@@ -65,8 +65,8 @@ pub struct App {
     pub treemap_hits: Vec<MapHit>,
 }
 
-const COMMANDS: [&str; 10] = [
-    "cd", "..", "go", "go -d", "ls", "cls", "scan", "help", "exit", "quit",
+const COMMANDS: [&str; 11] = [
+    "cd", "..", "go", "go -d", "ls", "cls", "scan", "rescan", "help", "exit", "quit",
 ];
 
 impl App {
@@ -486,7 +486,7 @@ impl App {
             self.toast(
                 StatusKind::Info,
                 format!(
-                    "{} already analyzed on {} — press r to refresh",
+                    "{} already analyzed on {} — press r or run :rescan to refresh",
                     name,
                     format_date(record.scanned_at)
                 ),
@@ -499,6 +499,27 @@ impl App {
         }
         self.tree.scan_now(idx);
         self.toast(StatusKind::Success, format!("Analyzing {name}…"));
+    }
+
+    /// Force a fresh scan of the selected folder (or the parent folder of a
+    /// selected file), ignoring any cached result.
+    pub fn rescan_selected(&mut self) {
+        let Some(sel) = self.selected_node() else { return };
+        let mut idx = sel;
+        if !self.tree.nodes[idx].is_dir {
+            match self.tree.nodes[idx].parent {
+                Some(p) => idx = p,
+                None => return,
+            }
+        }
+        if self.tree.nodes[idx].is_virtual {
+            self.toast(StatusKind::Error, "Select a drive or folder to rescan");
+            return;
+        }
+        let name = self.tree.nodes[idx].name.clone();
+        self.tree.reload(idx);
+        self.recompute_visible(Some(idx));
+        self.toast(StatusKind::Success, format!("Rescanning {name}…"));
     }
 
     pub fn refresh(&mut self) {
@@ -606,6 +627,8 @@ impl App {
             self.status = None;
         } else if lower == "scan" {
             self.scan_selected();
+        } else if lower == "rescan" || lower == "scan --force" || lower == "scan -f" {
+            self.rescan_selected();
         } else if lower == "exit" || lower == "quit" {
             self.should_quit = true;
         } else if lower == "help" || lower == "?" {
@@ -989,6 +1012,23 @@ mod tests {
         let new_ts = app.tree.nodes[idx].scanned_at.expect("rescan timestamp");
         assert!(new_ts >= scanned_at);
         assert_eq!(app.tree.nodes[idx].stats.unwrap().files, 3);
+
+        // `scan` still reuses the cache, while the explicit `rescan` command
+        // always forces a fresh scan.
+        submit(&mut app, "scan");
+        assert!(!app.tree.scanning());
+        assert!(app
+            .status
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("already analyzed on"));
+        submit(&mut app, "rescan");
+        assert!(app.tree.scanning(), "rescan command should start a scan");
+        let status = app.status.as_ref().unwrap().text.clone();
+        assert!(status.contains("Rescanning"), "status: {status}");
+        wait_scan(&mut app);
+        assert!(app.tree.nodes[idx].scanned_at.unwrap() >= new_ts);
 
         let _ = fs::remove_dir_all(&base);
     }
