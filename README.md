@@ -19,6 +19,11 @@ up and down the whole filesystem — up to `This PC` and across drives.
   on a drive root stays instant.
 - **Details panel** — path, size breakdown (`bytes - KB - MB - GB`), modification
   time, contents count, access mode and depth for the selected item.
+- **Allocation map (treemap)** — under the details, a WinDirStat-style map of how
+  the selected folder's space is distributed among its children (folders and
+  files), colored by type. Click a block to select the corresponding folder or
+  file in the tree; `Tab` moves keyboard focus into the map to move between
+  blocks with the arrows and `Enter` to open a folder inside the map.
 - **Command bar** — `cd <path>`, `..`, `go [-d]`, `scan`, `ls`, `cls`, `help`,
   `exit`, with history (`↑`/`↓`) and `Tab` path completion.
 - **Directories-only mode** — toggle with `d` or `go -d`.
@@ -67,6 +72,10 @@ reachable above and around it.
 | `a` | Expand / collapse loaded folders |
 | `s` | Analyze folder sizes in the background |
 | `r` / `F5` | Reload and re-analyze the selected folder |
+| `Tab` | Focus the allocation map (`Tab` / `Esc` to go back) |
+| `←↑↓→` (in map) | Move selection between allocation blocks |
+| `Enter` (in map) | Open the selected folder inside the map |
+| Mouse click | Click an allocation block to select it in the tree |
 | `:` | Open the command bar |
 | `?` | Show all shortcuts |
 | `q` | Quit |

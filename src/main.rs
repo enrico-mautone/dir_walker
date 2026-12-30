@@ -7,9 +7,14 @@ use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::execute;
 
-use app::{App, Mode};
+use app::{App, Focus, Mode};
 
 const USAGE: &str = "\
 dir_walker 2.0 — premium terminal directory explorer & analyzer
@@ -36,6 +41,11 @@ INTERACTIVE KEYS:
     a                  Expand / collapse loaded folders
     s                  Analyze folder sizes in the background
     r / F5             Reload and re-analyze the selected folder
+    Tab                Focus the allocation map shown in the details panel
+    Arrows (in map)    Select a block (folder or file) in the map
+    Enter (in map)     Open the selected folder inside the map
+    Esc / Tab (in map) Return focus to the tree
+    Mouse              Click an allocation block to select it in the tree
     :                  Command bar: cd <path>, .., go [-d], ls, cls, scan, help, exit
     ?                  Show the full shortcut list
     q                  Quit
@@ -92,14 +102,48 @@ fn main() {
         std::process::exit(1);
     }
 
-    let mut terminal = ratatui::init();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+        default_hook(info);
+    }));
+
+    let mut terminal = match setup_terminal() {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("Error: unable to initialize the terminal: {err}");
+            std::process::exit(1);
+        }
+    };
     let mut app = App::new(start);
     let result = run(&mut terminal, &mut app);
-    ratatui::restore();
+    let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+    let _ = disable_raw_mode();
+    let _ = terminal.show_cursor();
 
     if let Err(err) = result {
         eprintln!("dir_walker terminated with an error: {err}");
         std::process::exit(1);
+    }
+}
+
+fn setup_terminal() -> io::Result<ratatui::DefaultTerminal> {
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    let backend = ratatui::backend::CrosstermBackend::new(stdout);
+    ratatui::Terminal::new(backend)
+}
+
+fn handle_mouse(app: &mut App, mouse: MouseEvent) {
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            app.handle_map_click(mouse.column, mouse.row);
+        }
+        MouseEventKind::ScrollUp => app.move_selection(-3),
+        MouseEventKind::ScrollDown => app.move_selection(3),
+        _ => {}
     }
 }
 
@@ -112,10 +156,14 @@ fn run(
         terminal.draw(|frame| ui::render(frame, app))?;
 
         if event::poll(Duration::from_millis(80))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
-                    handle_key(app, key);
+            match event::read()? {
+                Event::Key(key) => {
+                    if key.kind == KeyEventKind::Press {
+                        handle_key(app, key);
+                    }
                 }
+                Event::Mouse(mouse) => handle_mouse(app, mouse),
+                _ => {}
             }
         }
         if app.should_quit {
@@ -161,10 +209,29 @@ fn handle_normal_key(app: &mut App, key: KeyEvent) {
         app.show_help = false;
         return;
     }
+    if app.focus == Focus::Map {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => app.map_move(0, -1),
+            KeyCode::Down | KeyCode::Char('j') => app.map_move(0, 1),
+            KeyCode::Left | KeyCode::Char('h') => app.map_move(-1, 0),
+            KeyCode::Right | KeyCode::Char('l') => app.map_move(1, 0),
+            KeyCode::Enter | KeyCode::Char(' ') => app.map_enter(),
+            KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab => app.exit_map_focus(false),
+            KeyCode::Char('q') => app.should_quit = true,
+            KeyCode::Char('?') => app.show_help = true,
+            KeyCode::Char(':') | KeyCode::Char('/') => {
+                app.exit_map_focus(true);
+                app.enter_command_mode();
+            }
+            _ => {}
+        }
+        return;
+    }
     match key.code {
         KeyCode::Char('q') => app.should_quit = true,
         KeyCode::Char(':') | KeyCode::Char('/') => app.enter_command_mode(),
         KeyCode::Char('?') => app.show_help = true,
+        KeyCode::Tab => app.toggle_focus(),
         KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
         KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
         KeyCode::PageUp => app.page(false),

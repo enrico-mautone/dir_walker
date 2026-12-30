@@ -3,6 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
+use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 
 use crate::format::clean_path;
@@ -12,6 +13,20 @@ use crate::tree::{ScanMessage, Tree};
 pub enum Mode {
     Normal,
     Command,
+}
+
+/// Which pane receives keyboard navigation: the tree or the allocation map.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Focus {
+    Tree,
+    Map,
+}
+
+/// A clickable rectangle in the allocation treemap, bound to a tree node.
+#[derive(Clone, Copy, Debug)]
+pub struct MapHit {
+    pub rect: Rect,
+    pub node: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,6 +57,12 @@ pub struct App {
     pub spinner: usize,
     pub should_quit: bool,
     pub page_height: usize,
+    pub focus: Focus,
+    /// When set (while navigating the map with the keyboard), the treemap
+    /// stays anchored to this directory instead of following the selection.
+    pub map_root: Option<usize>,
+    /// Hit rectangles produced by the last render of the allocation map.
+    pub treemap_hits: Vec<MapHit>,
 }
 
 const COMMANDS: [&str; 10] = [
@@ -71,10 +92,195 @@ impl App {
             spinner: 0,
             should_quit: false,
             page_height: 20,
+            focus: Focus::Tree,
+            map_root: None,
+            treemap_hits: Vec::new(),
         };
         app.recompute_visible(Some(start_idx));
         app.scroll_selection_to_top();
         app
+    }
+
+    /// Directory whose allocation the map shows for a given tree selection:
+    /// the folder itself when a folder is selected, its parent for files.
+    pub fn auto_map_root(&self, sel: usize) -> Option<usize> {
+        let n = self.tree.nodes.get(sel)?;
+        if n.is_dir {
+            Some(sel)
+        } else {
+            n.parent
+        }
+    }
+
+    /// Expand the ancestors of `idx` without triggering new scans so the node
+    /// becomes visible in the tree.
+    fn reveal_ancestors(&mut self, idx: usize) {
+        let mut chain = Vec::new();
+        let mut cur = self.tree.nodes[idx].parent;
+        while let Some(p) = cur {
+            chain.push(p);
+            cur = self.tree.nodes[p].parent;
+        }
+        for &p in chain.iter().rev() {
+            if self.tree.nodes[p].is_dir && !self.tree.nodes[p].is_symlink && !self.tree.nodes[p].expanded
+            {
+                self.tree.expand_silent(p);
+            }
+        }
+    }
+
+    /// Select a node in the tree (e.g. from a click on an allocation block)
+    /// and return keyboard focus to the tree.
+    pub fn select_node(&mut self, idx: usize) {
+        if idx >= self.tree.nodes.len() {
+            return;
+        }
+        self.reveal_ancestors(idx);
+        self.focus = Focus::Tree;
+        self.map_root = None;
+        self.recompute_visible(Some(idx));
+    }
+
+    /// Select a node while keeping the allocation map frozen on its root.
+    fn select_node_keep_map(&mut self, idx: usize) {
+        if idx >= self.tree.nodes.len() {
+            return;
+        }
+        self.reveal_ancestors(idx);
+        self.recompute_visible(Some(idx));
+    }
+
+    /// Handle a left click on the allocation map: selects the deepest block
+    /// under the cursor (directory or file) in the tree.
+    pub fn handle_map_click(&mut self, col: u16, row: u16) -> bool {
+        let hit = self.treemap_hits.iter().rev().find(|h| {
+            col >= h.rect.x
+                && col < h.rect.x.saturating_add(h.rect.width)
+                && row >= h.rect.y
+                && row < h.rect.y.saturating_add(h.rect.height)
+        });
+        if let Some(h) = hit {
+            let node = h.node;
+            self.select_node(node);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Tab: switch keyboard focus between the tree and the allocation map.
+    pub fn toggle_focus(&mut self) {
+        match self.focus {
+            Focus::Tree => {
+                let Some(sel) = self.selected_node() else { return };
+                let Some(root) = self.auto_map_root(sel) else { return };
+                if self.treemap_hits.is_empty() {
+                    self.toast(
+                        StatusKind::Info,
+                        "No allocation map here — analyze a folder first (press s)",
+                    );
+                    return;
+                }
+                self.map_root = Some(root);
+                self.focus = Focus::Map;
+                self.toast(
+                    StatusKind::Info,
+                    "Allocation map focus — arrows select blocks · Enter opens · Tab/Esc back",
+                );
+            }
+            Focus::Map => self.exit_map_focus(false),
+        }
+    }
+
+    pub fn exit_map_focus(&mut self, quiet: bool) {
+        self.focus = Focus::Tree;
+        self.map_root = None;
+        if !quiet {
+            self.status = None;
+        }
+    }
+
+    /// Move the block selection inside the allocation map using arrow keys.
+    pub fn map_move(&mut self, dx: i32, dy: i32) {
+        if self.treemap_hits.is_empty() {
+            return;
+        }
+        let current = self.selected_node().and_then(|idx| {
+            self.treemap_hits
+                .iter()
+                .rev()
+                .find(|h| h.node == idx)
+                .copied()
+        });
+        let Some(cur) = current else {
+            let node = self.treemap_hits[0].node;
+            self.select_node_keep_map(node);
+            return;
+        };
+        let cur_cx = cur.rect.x as i32 * 2 + cur.rect.width as i32;
+        let cur_cy = cur.rect.y as i32 * 2 + cur.rect.height as i32;
+        let mut best: Option<(i64, usize)> = None;
+        for h in &self.treemap_hits {
+            if h.node == cur.node {
+                continue;
+            }
+            // Ignore ancestor containers of the current block.
+            if cur.rect.x >= h.rect.x
+                && cur.rect.y >= h.rect.y
+                && cur.rect.x + cur.rect.width <= h.rect.x + h.rect.width
+                && cur.rect.y + cur.rect.height <= h.rect.y + h.rect.height
+            {
+                continue;
+            }
+            let cx = h.rect.x as i32 * 2 + h.rect.width as i32;
+            let cy = h.rect.y as i32 * 2 + h.rect.height as i32;
+            let vx = cx - cur_cx;
+            let vy = cy - cur_cy;
+            let (primary, perp) = if dx != 0 {
+                if vx * dx <= 0 {
+                    continue;
+                }
+                (vx.abs(), vy.abs())
+            } else {
+                if vy * dy <= 0 {
+                    continue;
+                }
+                (vy.abs(), vx.abs())
+            };
+            let score = primary as i64 * 2 + perp as i64 * 3;
+            if best.map_or(true, |(bs, _)| score < bs) {
+                best = Some((score, h.node));
+            }
+        }
+        if let Some((_, node)) = best {
+            self.select_node_keep_map(node);
+        }
+    }
+
+    /// Enter while the map is focused: open the selected folder inside the map
+    /// (drill down) or confirm a file selection and return to the tree.
+    pub fn map_enter(&mut self) {
+        let Some(idx) = self.selected_node() else { return };
+        let (is_dir, is_virtual, name) = {
+            let n = &self.tree.nodes[idx];
+            (n.is_dir, n.is_virtual, n.name.clone())
+        };
+        if is_dir && !is_virtual {
+            if self.map_root == Some(idx) {
+                // already showing this folder's contents: drill to first child
+                if let Some(&first) = self.tree.nodes[idx].children.first() {
+                    self.select_node_keep_map(first);
+                }
+            } else {
+                self.map_root = Some(idx);
+                self.toast(
+                    StatusKind::Info,
+                    format!("Allocation of {name} — Tab/Esc to leave the map"),
+                );
+            }
+        } else {
+            self.exit_map_focus(true);
+        }
     }
 
     /// Place the selected row near the top of the viewport so its children
