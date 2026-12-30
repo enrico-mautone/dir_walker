@@ -542,7 +542,7 @@ impl App {
         let name = self.tree.nodes[idx].name.clone();
         self.tree.reload(idx);
         self.recompute_visible(Some(idx));
-        self.toast(StatusKind::Info, format!("Refreshing {name}…"));
+        self.toast(StatusKind::Success, format!("Rescanning {name}…"));
     }
 
     // ---------- command mode ----------

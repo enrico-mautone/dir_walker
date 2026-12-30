@@ -77,7 +77,7 @@ reachable above and around it.
 | `d` | Toggle directories-only mode (`go -d`) |
 | `a` | Expand / collapse loaded folders |
 | `s` | Analyze folder sizes (reuses saved scan results if available) |
-| `r` / `F5` | Reload and force a fresh analysis of the selected folder |
+| `r` / `F5` | Rescan the selected folder (fresh scan, ignores the cache) |
 | `Tab` | Focus the allocation map (`Tab` / `Esc` to go back) |
 | `←↑↓→` (in map) | Move selection between allocation blocks |
 | `Enter` (in map) | Open the selected folder inside the map |
@@ -96,7 +96,7 @@ reachable above and around it.
 | `go -d` | Show directories only |
 | `scan` | Analyze the selected folder (reuses saved scan results) |
 | `rescan` | Force a fresh scan of the selected folder (`scan -f` works too) |
-| `ls` | Reload and force a fresh analysis of the selected folder |
+| `ls` | Rescan the selected folder (same as `r`) |
 | `cls` | Clear messages and collapse folders |
 | `help` | Open the shortcut overlay |
 | `exit` / `quit` | Leave dir_walker |

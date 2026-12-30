@@ -40,7 +40,7 @@ INTERACTIVE KEYS:
     d                  Toggle directories-only mode (like `go -d`)
     a                  Expand / collapse loaded folders
     s                  Analyze folder sizes (saved scans are reused)
-    r / F5             Reload and force a fresh analysis of the selected folder
+    r / F5             Rescan the selected folder (fresh scan, ignores the cache)
     Tab                Focus the allocation map shown in the details panel
     Arrows (in map)    Select a block (folder or file) in the map
     Enter (in map)     Open the selected folder inside the map
@@ -218,6 +218,7 @@ fn handle_normal_key(app: &mut App, key: KeyEvent) {
             KeyCode::Enter | KeyCode::Char(' ') => app.map_enter(),
             KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab => app.exit_map_focus(false),
             KeyCode::Char('q') => app.should_quit = true,
+            KeyCode::Char('r') | KeyCode::F(5) => app.refresh(),
             KeyCode::Char('?') => app.show_help = true,
             KeyCode::Char(':') | KeyCode::Char('/') => {
                 app.exit_map_focus(true);
